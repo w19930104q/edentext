@@ -8,7 +8,7 @@ import { EdenTextFrame } from './index.js';
 const SETTINGS = ['user', 'locale', 'theme', 'chrome', 'name', 'accent', 'ai', 'dictation', 'templates'];
 
 export const EdenText = forwardRef(function EdenText(props, ref) {
-  const { url, onReady, onDirty, onSaveRequest, onWarning, onTemplate, onError, ...rest } = props;
+  const { url, onReady, onDirty, onSaveRequest, onWarning, onTemplate, onDocument, onError, ...rest } = props;
   const settings = {};
   const attrs = {};
   for (const [k, v] of Object.entries(rest)) {
@@ -18,7 +18,7 @@ export const EdenText = forwardRef(function EdenText(props, ref) {
   const box = useRef(null);
   const frame = useRef(null);
   const latest = useRef({});
-  latest.current = { settings, key, onReady, onDirty, onSaveRequest, onWarning, onTemplate, onError };
+  latest.current = { settings, key, onReady, onDirty, onSaveRequest, onWarning, onTemplate, onDocument, onError };
 
   // One iframe per url. Strict Mode's second mount builds a fresh one after the first is gone.
   useEffect(() => {
@@ -30,6 +30,7 @@ export const EdenText = forwardRef(function EdenText(props, ref) {
     ed.on('saveRequest', () => live() && latest.current.onSaveRequest?.());
     ed.on('warning', (m) => live() && latest.current.onWarning?.(m.warnings));
     ed.on('template', (m) => live() && latest.current.onTemplate?.(m.template, m.name));
+    ed.on('document', (m) => live() && latest.current.onDocument?.(m));
     ed.ready.then(() => live() && latest.current.onReady?.(ed), (err) => live() && latest.current.onError?.(err));
     return () => {
       if (live()) frame.current = null;
@@ -53,11 +54,11 @@ export const EdenText = forwardRef(function EdenText(props, ref) {
     return {
       get ready() { return need().ready; },
       get version() { return frame.current?.version; },
-      configure: (s) => need().configure(s),
-      load: (data, name) => need().load(data, name),
-      newDocument: (name) => need().newDocument(name),
-      export: (format) => need().export(format),
-      markSaved: () => need().markSaved(),
+      configure: (s, options) => need().configure(s, options),
+      load: (data, name, options) => need().load(data, name, options),
+      newDocument: (name, options) => need().newDocument(name, options),
+      export: (format, options) => need().export(format, options),
+      markSaved: (...args) => need().markSaved(...args),
     };
   }, []);
 

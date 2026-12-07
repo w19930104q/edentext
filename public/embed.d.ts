@@ -85,6 +85,22 @@ export interface EdenTextOptions extends EdenTextSettings {
   url?: string;
 }
 
+export interface EdenTextRequestOptions {
+  /** Aborts the request locally and asks the editor to stop its work. */
+  signal?: AbortSignal;
+  /** Rejects with EdenTextTimeoutError and asks the editor to stop the request. */
+  timeoutMs?: number;
+}
+
+export class EdenTextRequestError extends Error {
+  code: string;
+}
+export class EdenTextTimeoutError extends EdenTextRequestError {
+  timeoutMs: number;
+}
+export class EdenTextCancelledError extends EdenTextRequestError {}
+export class EdenTextDestroyedError extends EdenTextRequestError {}
+
 export interface EdenTextEvents {
   dirty: { type: 'dirty'; dirty: boolean };
   /** The reader pressed Save or Ctrl+S. */
@@ -92,6 +108,8 @@ export interface EdenTextEvents {
   warning: { type: 'warning'; warnings: string[] };
   /** The reader started a new, unsaved document from a template: it has no file of the host's yet. */
   template: { type: 'template'; template: string; name: string };
+  /** The editor's current document identity and host file name. */
+  document: { type: 'document'; documentId: string; name: string };
 }
 
 export class EdenTextFrame {
@@ -100,13 +118,15 @@ export class EdenTextFrame {
   readonly ready: Promise<EdenTextFrame>;
   /** The EdenText version, set once `ready` resolves. */
   version?: string;
-  configure(settings: EdenTextSettings): Promise<void>;
+  configure(settings: EdenTextSettings, options?: EdenTextRequestOptions): Promise<void>;
   /** Resolves false when the reader backed out, e.g. at a password prompt. */
-  load(data: Blob | ArrayBuffer | Uint8Array, name?: string): Promise<boolean>;
-  newDocument(name?: string): Promise<void>;
+  load(data: Blob | ArrayBuffer | Uint8Array, name?: string, options?: EdenTextRequestOptions): Promise<boolean>;
+  newDocument(name?: string, options?: EdenTextRequestOptions): Promise<void>;
   /** The document stays changed until `markSaved()`. */
-  export(format: 'odt' | 'docx' | 'pdf'): Promise<File>;
-  markSaved(): Promise<void>;
+  export(format: 'odt' | 'docx' | 'pdf', options?: EdenTextRequestOptions): Promise<File & { documentId: string }>;
+  /** Pass the exported File's documentId to avoid clearing a newer document's dirty state. */
+  markSaved(documentId?: string, options?: EdenTextRequestOptions): Promise<{ ok: true; applied: boolean; documentId: string; name: string }>;
+  markSaved(options?: EdenTextRequestOptions): Promise<{ ok: true; applied: boolean; documentId: string; name: string }>;
   on<K extends keyof EdenTextEvents>(type: K, fn: (message: EdenTextEvents[K]) => void): () => void;
   destroy(): void;
 }

@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EdenText embed lifecycle host</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body { margin: 0; font: 13px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background: #eef2f7; }
+      .shell { display: grid; grid-template-columns: minmax(560px, 1fr) 430px; height: 100vh; }
+      .editor-pane { min-width: 0; display: flex; flex-direction: column; background: #fff; }
+      .host-bar { display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid #d7deea; background: #f8fafc; }
+      .host-bar strong { font-size: 13px; }
+      .pill { padding: 2px 8px; border-radius: 999px; background: #e0e7ff; color: #3730a3; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      #mount { flex: 1; min-height: 0; }
+      .receipt-pane { overflow: auto; padding: 14px; background: #101827; color: #dbeafe; }
+      .receipt-pane h1 { margin: 0 0 4px; font-size: 17px; color: #fff; }
+      .receipt-pane p { margin: 0 0 12px; color: #93c5fd; }
+      #summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+      .summary-pill { border: 1px solid #334155; border-radius: 6px; padding: 3px 8px; font: 11px ui-monospace, monospace; }
+      ol#receipts { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+      .receipt { border: 1px solid #334155; border-left-width: 4px; border-radius: 7px; padding: 8px 10px; background: #172033; }
+      .receipt .head { display: flex; justify-content: space-between; gap: 8px; font-weight: 700; }
+      .receipt .id { font-family: ui-monospace, monospace; color: #bfdbfe; }
+      .receipt .status { text-transform: uppercase; letter-spacing: .04em; font-size: 11px; }
+      .receipt.pending { border-left-color: #f59e0b; }
+      .receipt.fulfilled { border-left-color: #22c55e; }
+      .receipt.cancelled { border-left-color: #38bdf8; }
+      .receipt.timeout { border-left-color: #fb923c; }
+      .receipt.destroyed { border-left-color: #a78bfa; }
+      .receipt.error { border-left-color: #f87171; }
+      .receipt pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font: 11px/1.4 ui-monospace, monospace; color: #cbd5e1; }
+      h2 { margin: 18px 0 8px; font-size: 13px; color: #fff; }
+      ul#document-events { margin: 0; padding-left: 18px; font: 11px/1.5 ui-monospace, monospace; color: #a7f3d0; }
+      .ok { color: #86efac; }
+      .bad { color: #fca5a5; }
+      .wait { color: #fcd34d; }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <section class="editor-pane">
+        <div class="host-bar">
+          <strong>Host embed page</strong>
+          <span class="pill" id="instance-pill">instance: none</span>
+          <span class="pill" id="identity-pill">document: none</span>
+          <span class="pill" id="dirty-pill">dirty: none</span>
+        </div>
+        <div id="mount"></div>
+      </section>
+      <aside class="receipt-pane">
+        <h1>Host receipt area</h1>
+        <p>Every bridge call keeps its original request id and lifecycle status.</p>
+        <div id="summary"></div>
+        <ol id="receipts"></ol>
+        <h2>Editor document events</h2>
+        <ul id="document-events"></ul>
+      </aside>
+    </div>
+
+    <script type="module">
+      import {
+        EdenTextFrame,
+        EdenTextTimeoutError,
+        EdenTextCancelledError,
+        EdenTextDestroyedError,
+      } from '/embed.js';
+
+      const editorUrl = new URLSearchParams(location.search).get('editor') ?? `${location.origin}/`;
+      const mount = document.getElementById('mount');
+      const receiptList = document.getElementById('receipts');
+      const eventList = document.getElementById('document-events');
+      const summary = document.getElementById('summary');
+      const instancePill = document.getElementById('instance-pill');
+      const identityPill = document.getElementById('identity-pill');
+      const dirtyPill = document.getElementById('dirty-pill');
+
+      const receipts = [];
+      const documentEvents = [];
+      const dirtyEvents = [];
+      let first = null;
+      let second = null;
+      let raceExportFile = null;
+      let rebuiltExportFile = null;
+      let protectedBytes = null;
+      let cancelController = null;
+
+      function classify(error) {
+        if (error?.code === 'timeout' || error instanceof EdenTextTimeoutError) return 'timeout';
+        if (error?.code === 'cancelled' || error instanceof EdenTextCancelledError) return 'cancelled';
+        if (error?.code === 'destroyed' || error instanceof EdenTextDestroyedError) return 'destroyed';
+        return 'error';
+      }
+
+      function safeDetail(value) {
+        if (value instanceof File) {
+          return { name: value.name, size: value.size, type: value.type, documentId: value.documentId };
+        }
+        try {
+          return JSON.parse(JSON.stringify(value ?? null, (_key, item) => {
+            if (item instanceof ArrayBuffer) return { __arrayBufferBytes: item.byteLength };
+            if (ArrayBuffer.isView(item)) return { __bytes: item.byteLength };
+            return item;
+          }));
+        } catch {
+          return String(value);
+        }
+      }
+
+      function renderReceipt(record) {
+        let row = document.getElementById(`receipt-${record.id}`);
+        if (!row) {
+          row = document.createElement('li');
+          row.id = `receipt-${record.id}`;
+          receiptList.appendChild(row);
+        }
+        row.className = `receipt ${record.status}`;
+        const detail = record.error
+          ? `${record.error.name}: ${record.error.message}${record.error.code ? ` [${record.error.code}]` : ''}`
+          : JSON.stringify(record.detail, null, 2);
+        row.innerHTML = `
+          <div class="head"><span class="id">${record.id} · ${record.action}</span><span class="status">${record.status}</span></div>
+          <pre></pre>`;
+        row.querySelector('pre').textContent = detail;
+        const counts = receipts.reduce((acc, item) => {
+          acc[item.status] = (acc[item.status] ?? 0) + 1;
+          return acc;
+        }, {});
+        summary.innerHTML = Object.entries(counts).map(([status, count]) =>
+          `<span class="summary-pill">${status}: ${count}</span>`).join('');
+      }
+
+      function track(id, action, work) {
+        const record = { id, action, status: 'pending', detail: null, error: null };
+        receipts.push(record);
+        renderReceipt(record);
+        const promise = Promise.resolve().then(work).then(
+          (value) => {
+            record.status = 'fulfilled';
+            record.detail = safeDetail(value);
+            renderReceipt(record);
+            return value;
+          },
+          (error) => {
+            record.status = classify(error);
+            record.error = { name: error?.name ?? 'Error', code: error?.code ?? null, message: error?.message ?? String(error) };
+            renderReceipt(record);
+            throw error;
+          },
+        );
+        promise.catch(() => {});
+        return promise;
+      }
+
+      function bindEvents(ed, instanceName) {
+        ed.on('document', (message) => {
+          const event = { instance: instanceName, documentId: message.documentId, name: message.name, at: Date.now() };
+          documentEvents.push(event);
+          instancePill.textContent = `instance: ${instanceName}`;
+          identityPill.textContent = `document: ${message.name || '(untitled)'} · ${message.documentId.slice(-8)}`;
+          const item = document.createElement('li');
+          item.textContent = `${instanceName} ${message.documentId} name=${message.name || '∅'}`;
+          eventList.prepend(item);
+        });
+        ed.on('dirty', (message) => {
+          dirtyEvents.push({ instance: instanceName, documentId: message.documentId, dirty: message.dirty, at: Date.now() });
+          dirtyPill.textContent = `dirty: ${message.dirty ? 'yes' : 'no'} (${String(message.documentId).slice(-8)})`;
+          dirtyPill.className = `pill ${message.dirty ? 'bad' : 'ok'}`;
+        });
+      }
+
+      function bytesToBase64(bytes) {
+        let binary = '';
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        return btoa(binary);
+      }
+
+      window.__lifecycle = {
+        receipts: () => receipts.map(({ id, action, status, detail, error }) => ({ id, action, status, detail, error })),
+        documentEvents: () => documentEvents,
+        dirtyEvents: () => dirtyEvents,
+        setProtectedBytes: (bytes) => { protectedBytes = bytes; },
+        async initFirst() {
+          first = new EdenTextFrame(mount, { url: editorUrl, name: 'race-host.odt', ai: false, dictation: false, locale: 'en' });
+          bindEvents(first, 'first');
+          await first.ready;
+          return first.version;
+        },
+        raceLoad() {
+          return track('load-race', 'delayed load then New', async () => {
+            const bytes = await (await fetch('/sample.odt')).arrayBuffer();
+            return first.load(bytes, 'delayed-old.odt');
+          });
+        },
+        raceNew() {
+          return track('new-race', 'New replaces delayed load', () => first.newDocument('replacement-new.odt'));
+        },
+        raceExport() {
+          return track('export-race', 'export after race New', async () => {
+            raceExportFile = await first.export('odt');
+            return { name: raceExportFile.name, documentId: raceExportFile.documentId, size: raceExportFile.size };
+          });
+        },
+        async raceExportBase64() {
+          return bytesToBase64(new Uint8Array(await raceExportFile.arrayBuffer()));
+        },
+        timeoutLoad() {
+          return track('load-timeout', 'encrypted load times out', () =>
+            first.load(protectedBytes, 'timeout-old.odt', { timeoutMs: 700 }));
+        },
+        cancelLoad() {
+          cancelController = new AbortController();
+          return track('load-cancel', 'encrypted load aborted by host', () =>
+            first.load(protectedBytes, 'cancel-old.odt', { signal: cancelController.signal }));
+        },
+        abortCancelLoad() { cancelController?.abort(); },
+        pendingDestroyLoad() {
+          return track('load-destroy', 'load waiting when frame is destroyed', () =>
+            first.load(protectedBytes, 'destroy-old.odt'));
+        },
+        configureBeforeDestroy() {
+          return track('configure-before-destroy', 'configure before destroy', () =>
+            first.configure({ name: 'before-destroy.odt' }));
+        },
+        destroyFirst() { first.destroy(); },
+        configureAfterDestroy() {
+          return track('configure-after-destroy', 'configure on destroyed helper', () =>
+            first.configure({ name: 'ghost.odt' }));
+        },
+        async mountSecond() {
+          second = new EdenTextFrame(mount, { url: editorUrl, name: 'rebuilt-host.odt', ai: false, dictation: false, locale: 'en' });
+          bindEvents(second, 'second');
+          await second.ready;
+          return second.version;
+        },
+        rebuiltNew() {
+          return track('new-rebuilt', 'remount starts rebuilt document', () => second.newDocument('rebuilt-new.odt'));
+        },
+        rebuiltExport() {
+          return track('export-rebuilt', 'export rebuilt identity', async () => {
+            rebuiltExportFile = await second.export('odt');
+            return { name: rebuiltExportFile.name, documentId: rebuiltExportFile.documentId, size: rebuiltExportFile.size };
+          });
+        },
+        async rebuiltExportBase64() {
+          return bytesToBase64(new Uint8Array(await rebuiltExportFile.arrayBuffer()));
+        },
+        markSaved(documentId, label) {
+          return track(`mark-${label}`, `markSaved ${label}`, () => second.markSaved(documentId));
+        },
+      };
+    </script>
+  </body>
+</html>

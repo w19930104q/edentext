@@ -70,7 +70,7 @@
   import { takeOpening, unload, type Opening } from './lib/collab/leave';
   import { SHELVED, TEMPLATES } from './lib/templates/registry';
   import { collabRelay, collabServing, collabView, joinCollab, leaveCollab, probeRelay, startCollab, type SessionApp } from './lib/collab/appSession.svelte';
-  import { startBridge, notify, type EmbedSettings, type ExportFormat } from './lib/embed/bridge';
+  import { startBridge, notify, abortable, throwIfAborted, type EmbedSettings, type ExportFormat } from './lib/embed/bridge';
   import { printMarkup } from './lib/storage/printMarkup.svelte';
   import { commentsInPane, changesInPane, markupAttrs, markupView, setShowChanges, setShowComments, showComments } from './lib/storage/markup.svelte';
   import { defaultDocumentLanguage, isAsianTag, loadDocumentLanguage, numberingScripts, loadDocumentLanguageOther, pickDocumentLanguage, saveDocumentLanguage, saveDocumentLanguageOther, odfFromLanguage, tagForLanguage, westernCode, spellAltCode, type DocumentLanguage } from './lib/storage/documentLanguage';
@@ -236,6 +236,15 @@
   // Whether there is a file to lose those changes from — a saved file makes the dot,
   // and the unload warning, follow the changes rather than the document's existence.
   let documentHasFile = $state(false);
+  // One identity per document committed through import, New or a template. Protocol
+  // replies and dirty/document events carry it so a late export or mark-saved call can
+  // be matched to the file the host still holds.
+  let embedDocumentSeq = 0;
+  let embedDocumentId = $state(`embed-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
+  function nextEmbedDocumentId(): string {
+    embedDocumentId = `embed-${Date.now().toString(36)}-${(embedDocumentSeq++).toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    return embedDocumentId;
+  }
 
   // The page count rides in with the zones but is a layout result, not an edit: a
   // late-loading font repaginating the document must not mark it changed.
@@ -778,6 +787,15 @@
   let busyProgress = $state<number | null>(null);
   // The spinner is painted before a long synchronous step starts, or not until after it.
   const painted = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+  function hostFileNameBase(name: string): string {
+    return docNameOfFile(name.trim());
+  }
+  function hostDocumentFormat(name: string): DocumentFormat | undefined {
+    const trimmed = name.trim();
+    if (/\.(docx|dotx)$/i.test(trimmed)) return 'docx';
+    if (/\.(odt|ott)$/i.test(trimmed)) return 'odt';
+    return undefined;
+  }
   // The page grid builds a view of the whole document per cell, seconds on a long one,
   // so the editor takes a new page count only once the spinner is on screen.
   let gridColumns = $state(loadPageColumns());
@@ -923,6 +941,7 @@
     resetDocumentState();
     layout.pageRtl = defaultPageRtl(documentLanguage);
     markSaved();
+    nextEmbedDocumentId();
   }
 
   function handleNew() {
@@ -953,6 +972,7 @@
     layout.foldMarks = data.foldMarks === true;
     documentName = entry.name();
     markSaved();
+    nextEmbedDocumentId();
     editor.commands.focus();
   }
 
@@ -1051,12 +1071,23 @@
   }
 
   // Ask until the password fits or the user gives up; null means give up.
-  async function unprotect(bytes: Uint8Array): Promise<{ bytes: Uint8Array; password: string } | null> {
+  async function unprotect(bytes: Uint8Array, signal?: AbortSignal): Promise<{ bytes: Uint8Array; password: string } | null> {
     for (;;) {
-      const password = await new Promise<string | null>((resolve) => {
-        askResolve = resolve;
+      const password = await new Promise<string | null>((resolve, reject) => {
+        const onAbort = () => {
+          passwordAskOpen = false;
+          askResolve = null;
+          reject(new DOMException('Embed request cancelled', 'AbortError'));
+        };
+        if (signal?.aborted) { onAbort(); return; }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        askResolve = (value) => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(value);
+        };
         passwordAskOpen = true;
       });
+      throwIfAborted(signal);
       if (password === null) return null;
       try {
         const plain = await decryptPackage(bytes, password);
@@ -1069,7 +1100,7 @@
     }
   }
 
-  async function importBytes(bytes: Uint8Array, name: string) {
+  async function importBytes(bytes: Uint8Array, name: string, signal?: AbortSignal) {
     let isDocx = name.endsWith('.docx') || name.endsWith('.dotx');
     // Pre-decode any images in a format the browser can't render (TIFF, …) to PNG.
     // Lazy: the decoder loads only when such an image is present, else this is a no-op.
@@ -1077,7 +1108,8 @@
     // An extension can be wrong (a renamed or mis-saved file) and both word processors
     // go by content, so the other format is tried before the file is called broken —
     // a file that is neither reports the error for the extension it carries.
-    const [{ importOdt }, { importDocx }] = await Promise.all([import('./lib/import/odt'), import('./lib/import/docx')]);
+    const modules = Promise.all([import('./lib/import/odt'), import('./lib/import/docx')]);
+    const [{ importOdt }, { importDocx }] = await abortable(modules, signal);
     try {
       return { result: isDocx ? importDocx(bytes, converted) : importOdt(bytes, converted), isDocx };
     } catch (err) {
@@ -1131,23 +1163,27 @@
   // `host` is an embedding application's or the session's load: it replaces the document
   // unasked, and hears of warnings and failures instead of the reader. `asked`: the reader
   // already agreed to replace it. False = nothing was opened.
-  async function applyImport(bytes: Uint8Array, handle: FileSystemFileHandle | null, sourceName?: string, host?: { warn: (warnings: string[]) => void }, asked = false, templateName?: string): Promise<boolean> {
+  async function applyImport(bytes: Uint8Array, handle: FileSystemFileHandle | null, sourceName?: string, host?: { warn: (warnings: string[]) => void }, asked = false, templateName?: string, signal?: AbortSignal): Promise<boolean> {
     if (!editor || (!host && leaveFirst({ file: { bytes, name: sourceName ?? '', handle } }))) return false;
+    throwIfAborted(signal);
     try {
       // Before anything reads the archive: an encrypted file is not one yet.
       let password: string | null = null;
       if (isProtected(bytes)) {
-        const opened = await unprotect(bytes);
+        const opened = await unprotect(bytes, signal);
         if (!opened) return false;
         ({ bytes, password } = opened);
       }
+      throwIfAborted(signal);
       busyTask = 'loading';
       await painted();
+      throwIfAborted(signal);
       const name = sourceName?.toLowerCase() ?? '';
       // A template is loaded for its content but never bound as the handle, so the
       // first Save prompts for a new document instead of overwriting the template.
       const isTemplate = templateName !== undefined || name.endsWith('.ott') || name.endsWith('.dotx');
-      const { result, isDocx } = await importBytes(bytes, name);
+      const { result, isDocx } = await importBytes(bytes, name, signal);
+      throwIfAborted(signal);
       const { content, error: bodyError } = repairContent(result.content, editor.schema);
       const zoneErrors: string[] = [];
       Object.assign(result, repairZones(result, zoneErrors));
@@ -1165,10 +1201,12 @@
       }
       busyTask = 'loading';
       await painted();
+      throwIfAborted(signal);
 
       // Register the document's embedded fonts (and persist them for next reload) before
       // rendering, so its text shows in the right face and isn't flagged as missing below.
       await registerEmbeddedFonts(result.fonts);
+      throwIfAborted(signal);
       void saveEmbeddedFonts(result.fonts);
       noteEmbeddedFonts(result.fonts.map((f) => f.family));
 
@@ -1220,6 +1258,7 @@
       // document's own, which is nowhere yet.
       documentHasFile = !isTemplate;
       markSaved();
+      nextEmbedDocumentId();
       if (sourceName) recentFiles = await rememberRecentFile(sourceName, isTemplate ? null : handle);
       await bindFile();
 
@@ -1629,21 +1668,30 @@
     if (typeof s.name === 'string') {
       // The file's name as the host keeps it, which is no edit of the document.
       const clean = !dirty;
-      documentName = s.name;
+      const trimmedName = s.name.trim();
+      documentName = trimmedName ? hostFileNameBase(trimmedName) : '';
+      const format = hostDocumentFormat(trimmedName);
+      if (format) documentFormat = format;
       if (clean) markSaved();
     }
   }
 
-  async function exportForHost(format: ExportFormat): Promise<{ bytes: Uint8Array; mime: string; name: string }> {
+  async function exportForHost(format: ExportFormat, signal?: AbortSignal): Promise<{ bytes: Uint8Array; mime: string; name: string; documentId: string }> {
+    throwIfAborted(signal);
     if (!editor) throw new Error('editor not ready');
+    const documentId = embedDocumentId;
     const json = editor.getJSON() as TiptapNode;
     if (format === 'pdf') {
       const pdf = await rasterPdf(true);
+      throwIfAborted(signal);
       if (!pdf) throw new Error('nothing to export');
-      return { bytes: new Uint8Array(pdf), mime: mimeOf('pdf'), name: `${stripOdtExtension(suggestedFilename(json))}.pdf` };
+      return { bytes: new Uint8Array(pdf), mime: mimeOf('pdf'), name: `${stripOdtExtension(suggestedFilename(json))}.pdf`, documentId };
     }
     const name = format === 'docx' ? suggestedFilenameDocx(json) : suggestedFilename(json);
-    return { bytes: await protect(await buildBytes(format, json), docPassword), mime: mimeOf(format), name };
+    const bytes = await protect(await buildBytes(format, json), docPassword);
+    throwIfAborted(signal);
+    if (embedDocumentId !== documentId) throw new DOMException('The document was replaced before export finished', 'AbortError');
+    return { bytes, mime: mimeOf(format), name, documentId: embedDocumentId };
   }
 
   let bridged = false;
@@ -1652,18 +1700,36 @@
     bridged = true;
     void startBridge({
       configure: configureEmbed,
-      load: (bytes, name) => applyImport(bytes, null, name, { warn: (warnings) => notify('warning', { warnings }) }),
-      newDocument: (name) => {
+      load: (bytes, name, signal) => applyImport(bytes, null, name, { warn: (warnings) => notify('warning', { warnings }) }, false, undefined, signal),
+      newDocument: (name, signal) => {
+        throwIfAborted(signal);
         startBlank();
-        if (name !== undefined) { documentName = name; markSaved(); }
+        if (name !== undefined) {
+          const trimmedName = name.trim();
+          documentName = trimmedName ? hostFileNameBase(trimmedName) : '';
+          const format = hostDocumentFormat(trimmedName);
+          if (format) documentFormat = format;
+          markSaved();
+        }
       },
       exportAs: exportForHost,
       // The host has stored what it exported: the document now has a file behind it.
-      markSaved: () => { documentHasFile = true; markSaved(); },
+      markSaved: (documentId) => {
+        if (documentId && documentId !== embedDocumentId) {
+          return { applied: false, documentId: embedDocumentId, name: documentName };
+        }
+        documentHasFile = true;
+        markSaved();
+        return { applied: true, documentId: embedDocumentId, name: documentName };
+      },
+      documentIdentity: () => ({ documentId: embedDocumentId, name: documentName }),
     });
   });
   $effect(() => {
-    if (embedded) notify('dirty', { dirty });
+    if (embedded) notify('dirty', { dirty, documentId: embedDocumentId });
+  });
+  $effect(() => {
+    if (embedded) notify('document', { documentId: embedDocumentId, name: documentName });
   });
 
   // A shared session (`collab/appSession.svelte.ts`); here only what the reader sees of it.

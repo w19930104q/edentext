@@ -9,11 +9,11 @@ import type { EdenTextEvents, EdenTextFrame, EdenTextSettings } from './index.js
 export class EdenTextElement extends HTMLElement {
   readonly ready: Promise<EdenTextFrame>;
   readonly version?: string;
-  configure(settings: EdenTextSettings): Promise<void>;
-  load(data: Blob | ArrayBuffer | Uint8Array, name?: string): Promise<boolean>;
-  newDocument(name?: string): Promise<void>;
-  export(format: 'odt' | 'docx' | 'pdf'): Promise<File>;
-  markSaved(): Promise<void>;
+  configure(settings: EdenTextSettings, options?: Parameters<EdenTextFrame['configure']>[1]): Promise<void>;
+  load(data: Blob | ArrayBuffer | Uint8Array, name?: string, options?: Parameters<EdenTextFrame['load']>[2]): Promise<boolean>;
+  newDocument(name?: string, options?: Parameters<EdenTextFrame['newDocument']>[1]): Promise<void>;
+  export(format: 'odt' | 'docx' | 'pdf', options?: Parameters<EdenTextFrame['export']>[1]): Promise<File & { documentId: string }>;
+  markSaved(...args: Parameters<EdenTextFrame['markSaved']>): ReturnType<EdenTextFrame['markSaved']>;
 }
 
 export interface EdenTextElementEventMap extends HTMLElementEventMap {
@@ -21,6 +21,7 @@ export interface EdenTextElementEventMap extends HTMLElementEventMap {
   saveRequest: CustomEvent<EdenTextEvents['saveRequest']>;
   warning: CustomEvent<EdenTextEvents['warning']>;
   template: CustomEvent<EdenTextEvents['template']>;
+  document: CustomEvent<EdenTextEvents['document']>;
   ready: CustomEvent<{ version?: string }>;
   error: CustomEvent<{ error: Error }>;
 }

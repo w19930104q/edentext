@@ -5,7 +5,7 @@ import { EdenTextFrame } from './index.js';
 
 // templates takes an object, so it goes through configure().
 const SETTINGS = ['user', 'locale', 'theme', 'chrome', 'name', 'accent', 'ai', 'dictation'];
-const EVENTS = ['dirty', 'saveRequest', 'warning', 'template'];
+const EVENTS = ['dirty', 'saveRequest', 'warning', 'template', 'document'];
 
 const value = (name, raw) => (name === 'ai' || name === 'dictation' ? raw !== 'false' : raw);
 
@@ -50,11 +50,11 @@ export class EdenTextElement extends Base {
 
   get ready() { return this.#need().ready; }
   get version() { return this.#frame?.version; }
-  configure(settings) { return this.#need().configure(settings); }
-  load(data, name) { return this.#need().load(data, name); }
-  newDocument(name) { return this.#need().newDocument(name); }
-  export(format) { return this.#need().export(format); }
-  markSaved() { return this.#need().markSaved(); }
+  configure(settings, options) { return this.#need().configure(settings, options); }
+  load(data, name, options) { return this.#need().load(data, name, options); }
+  newDocument(name, options) { return this.#need().newDocument(name, options); }
+  export(format, options) { return this.#need().export(format, options); }
+  markSaved(documentIdOrOptions, options) { return this.#need().markSaved(documentIdOrOptions, options); }
 }
 
 if (globalThis.customElements && !customElements.get('eden-text')) customElements.define('eden-text', EdenTextElement);

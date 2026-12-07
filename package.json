@@ -20,6 +20,7 @@
     "test:watch": "vitest",
     "test:lo": "vitest run tests/lo-roundtrip.test.ts tests/lo-fuzz.test.ts tests/lo-render-consistency.test.ts tests/lo-password.test.ts tests/lo-revisions.test.ts",
     "test:smoke": "node tests/smoke/run.mjs",
+    "test:embed-lifecycle": "node tests/embed-lifecycle/run.mjs",
     "test:dom": "node tests/dom/run.mjs",
     "test:layout": "node tests/layout/run.mjs",
     "test:monkey": "node tests/monkey/run.mjs",

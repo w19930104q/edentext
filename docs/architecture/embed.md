@@ -21,7 +21,7 @@ Another web application can show EdenText in an iframe and keep the document its
   condition. Only a build with `VITE_EDENTEXT_ATTRIBUTION=off` (commercial license) drops
   both (`whiteLabel`; the island's save menu gains About instead). No runtime switch.
 
-## Protocol (`src/lib/embed/bridge.ts`)
+## Protocol (`src/lib/embed/bridge.ts`; ordering, cancellation and document identity: [embed-lifecycle.md](embed-lifecycle.md))
 
 Every message is an object `{ edentext: 1, type, id?, … }`. The editor accepts messages
 only from `window.parent`, pins the host's origin at the first `init` and sends
