@@ -10,8 +10,8 @@
 
 
   // `progress`: the share of the task done (0…1), where the task can tell.
-  let { editor = null, task = null, progress = null }: {
-    editor?: Editor | null; task?: BusyTask | null; progress?: number | null;
+  let { editor = null, task = null, progress = null, onCancel = null }: {
+    editor?: Editor | null; task?: BusyTask | null; progress?: number | null; onCancel?: (() => void) | null;
   } = $props();
 
   // A layout running this long without a break shows; a shorter one would only flicker.
@@ -67,6 +67,9 @@
       <span class="bar" aria-hidden="true"><span style:width="{Math.round(progress * 100)}%"></span></span>
       {Math.round(progress * 100)} %
     {/if}
+    {#if task === 'pdf'}
+      <button type="button" class="cancel" onclick={() => onCancel?.()}>{t().common.cancel}</button>
+    {/if}
   {/if}
 </span>
 
@@ -93,5 +96,14 @@
     height: 100%;
     background: currentColor;
     opacity: 0.7;
+  }
+
+  .cancel {
+    border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    padding: 1px 6px;
+    font: inherit;
   }
 </style>

@@ -32,13 +32,13 @@ Read `docs/architecture/export.md` before changing ODF/DOCX export, post-pack pa
 sentinels, heading defaults, review printing, or header/footer export. Read the focused
 architecture document for tables, frames, formulas, formatting, notes, or encryption.
 
-The raster PDF and print paths (`pdf.ts`) capture the page copy in strips of pages, since one
-canvas for a long document exceeds every engine's limit and comes out blank; each strip keeps
+The raster PDF and print paths (`pdf.ts`) capture one page at a time from `Editor.svelte`'s
+page boxes, so mixed paper sizes keep their own MediaBox and crop origin. Each capture keeps
 only the blocks it reaches and a measured stand-in above them. Anything html2canvas cannot
 evaluate (counter() markers, outline counter-set) becomes literal text first, boxed like the
 live pseudo-element, or the copy's layout drifts from the editor's pagination.
-A strip clones only the parts it keeps (`utils/pageStrip.ts`, also the navigator's thumbnails), and page JPEGs are cropped and encoded in
-`pageWorker.ts` workers while the next strip renders.
+A capture clones only the parts it keeps (`utils/pageStrip.ts`, also the navigator's thumbnails), and page JPEGs are cropped and encoded in
+`pageWorker.ts` workers while the next page renders.
 
 The vector PDF (`printPdf`) builds one print page; a browser opens its print dialog on it, the desktop app turns it into the PDF file directly (`desktopPrintToPdf`).
 

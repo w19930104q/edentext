@@ -30,6 +30,7 @@ const PT = 72 / 96;  // CSS px @96dpi → PDF points
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
+type PageBox = { top: number; left: number; width: number; height: number };
 
 export interface PdfOptions {
   source: HTMLElement; // the live `.tiptap` element (editor.view.dom)
@@ -37,6 +38,7 @@ export interface PdfOptions {
   fileName?: string;   // document name (any extension); overrides the heading-derived name
   orientation?: Orientation;
   pageFormat?: PageFormat;
+  pageBoxes?: PageBox[];
   numPages?: number;
   /** Labels of the printed comment list; this module has no i18n of its own. */
   commentLabels?: CommentLabels;
@@ -44,6 +46,7 @@ export interface PdfOptions {
   printMarkup?: boolean;
   /** The share of the pages rastered so far (0…1). */
   onProgress?: (done: number) => void;
+  signal?: AbortSignal;
   /** Hand the bytes back instead of downloading them (an embedding host saves them). */
   toBytes?: boolean;
 }
@@ -53,6 +56,31 @@ type Run = { str: string; x: number; y: number; h: number }; // doc px, relative
 function pageDims(format: PageFormat, orientation: Orientation): { pageW: number; pageH: number } {
   const { w, h } = pageDimsCm(format, orientation);
   return { pageW: w * PX_PER_CM, pageH: h * PX_PER_CM };
+}
+
+function pageBoxesFromPaper(paper: HTMLElement, fallbackW: number, fallbackH: number, count: number): PageBox[] {
+  const runs = getComputedStyle(paper).getPropertyValue('--pb-page-runs').trim();
+  if (!runs) {
+    const cycle = fallbackH + PAGE_GAP;
+    return Array.from({ length: count }, (_, i) => ({ top: i * cycle, left: 0, width: fallbackW, height: fallbackH }));
+  }
+  const starts = runs.split(',').map((part) => {
+    const [from, height, left] = part.split('|').map(Number);
+    return { from, height, left };
+  }).filter((p) => Number.isFinite(p.from) && p.from >= 1);
+  const boxes: PageBox[] = [];
+  let run = { top: 0, left: 0, width: paper.clientWidth || fallbackW, height: fallbackH };
+  for (let page = 1; page <= count; page++) {
+    const next = starts.find((p) => p.from === page);
+    if (next) run = { ...run, height: next.height, left: Number.isFinite(next.left) ? next.left : 0 };
+    boxes.push({ ...run });
+    run = { ...run, top: run.top + run.height + PAGE_GAP };
+  }
+  return boxes;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new DOMException('PDF export cancelled', 'AbortError');
 }
 
 // Off-screen, scale-1, theme-neutral copy of the live .paper. Rendered identically to
@@ -261,36 +289,41 @@ function materializeOutlineLabels(root: HTMLElement): void {
   }
 }
 
-// Device px a strip of pages may be tall: one canvas for a whole long document exceeds
-// every engine's limit and comes out blank (Firefox caps a side at 32767).
-const STRIP_PX = 32000;
-
-// The live .paper's pages as page-sized JPEGs, rastered off screen at scale 1 in
-// strips of pages (page i occupies [i*cycle, i*cycle+pageH]); the caller invokes cleanup()
-// once done reading `clone`. `scale` = oversampling @ A4 (2 ≈ 192 dpi, 3 ≈ 288 dpi).
+// The live .paper's pages as page-sized JPEGs, rastered off screen at scale 1. The
+// caller invokes cleanup() once done reading `clone`; scale 2 is about 192 dpi.
 export async function renderPages(opts: PdfOptions, scale = 2): Promise<{
-  images: Blob[]; clone: HTMLElement; pages: number;
-  pageW: number; pageH: number; cycle: number; scale: number; cleanup: () => void;
+  images: Blob[]; clone: HTMLElement; pages: number; pageBoxes: PageBox[];
+  pageW: number; pageH: number; scale: number; cleanup: () => void;
 }> {
   const paper = opts.source.closest('.paper') as HTMLElement | null;
   if (!paper) throw new Error('paper element not found');
   const orientation: Orientation = opts.orientation ?? 'portrait';
   const { pageW, pageH } = pageDims(opts.pageFormat ?? 'A4', orientation);
-  const cycle = pageH + PAGE_GAP;
 
   // The header/footer layer draws a window of pages; the capture takes them all.
   allPagesDrawn.on = true;
   await tick();
-  const { holder, clone, style } = buildClone(paper, pageW, opts.printMarkup !== false);
+  const estimatedPages = Math.max(1, opts.numPages ?? 1);
+  const fallbackBoxes = Array.from({ length: estimatedPages }, (_, i) => ({
+    top: i * (pageH + PAGE_GAP), left: 0, width: pageW, height: pageH,
+  }));
+  const liveBoxes = opts.pageBoxes?.length === estimatedPages ? opts.pageBoxes
+    : pageBoxesFromPaper(paper, pageW, pageH, estimatedPages);
+  const renderWidth = Math.max(pageW, ...liveBoxes.map((b) => b.width));
+  const { holder, clone, style } = buildClone(paper, renderWidth, opts.printMarkup !== false);
   allPagesDrawn.on = false;
   document.head.appendChild(style);
   document.body.appendChild(holder);
   const strip = holder.cloneNode(false) as HTMLElement;
   const cleanup = () => { holder.remove(); strip.remove(); style.remove(); };
   let encoder: ReturnType<typeof pageEncoder> | undefined;
+  const onAbort = () => cleanup();
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
+    throwIfAborted(opts.signal);
     await document.fonts.ready;
+    throwIfAborted(opts.signal);
     materializeListMarkers(clone);
     materializeOutlineLabels(clone);
     // Nothing hidden paints, yet html2canvas clones and parses it: the editing handles
@@ -298,9 +331,10 @@ export async function renderPages(opts: PdfOptions, scale = 2): Promise<{
     Array.from(clone.querySelectorAll('*'))
       .filter((el) => el instanceof HTMLElement && el.tagName !== 'STYLE' && getComputedStyle(el).display === 'none')
       .forEach((el) => el.remove());
-    const pages = Math.max(1, opts.numPages ?? Math.round((clone.offsetHeight + PAGE_GAP) / cycle));
+    const pageBoxes = opts.pageBoxes?.length === estimatedPages ? opts.pageBoxes
+      : pageBoxesFromPaper(clone, pageW, pageH, estimatedPages);
+    const pages = Math.max(1, opts.numPages ?? pageBoxes.length);
     const parts = measureParts(clone);
-    const perStrip = Math.max(1, Math.floor(STRIP_PX / (cycle * scale)));
     const html2canvas = (await import('html2canvas')).default;
     opts.onProgress?.(0);
     // Encoded off the main thread where the engine can, while the next strip renders.
@@ -308,34 +342,35 @@ export async function renderPages(opts: PdfOptions, scale = 2): Promise<{
     const images: Promise<Blob>[] = [];
     let encoded = 0;
     document.body.appendChild(strip);
-    for (let first = 0; first < pages; first += perStrip) {
-      const n = Math.min(perStrip, pages - first);
-      strip.replaceChildren(pdfStrip(clone, parts, first * cycle - pageH / 2, (first + n) * cycle + pageH / 2));
+    for (let i = 0; i < pages; i++) {
+      throwIfAborted(opts.signal);
+      const box = pageBoxes[i] ?? fallbackBoxes[Math.min(i, fallbackBoxes.length - 1)];
+      strip.replaceChildren(pdfStrip(clone, parts, box.top, box.top + box.height));
       alignStrip(strip.firstElementChild as HTMLElement);
       const canvas = await html2canvas(strip.firstElementChild as HTMLElement, {
         scale,
         backgroundColor: '#ffffff',
-        y: first * cycle,
-        width: pageW,
-        height: n * cycle,
-        windowWidth: pageW,
+        y: box.top,
+        x: 0,
+        width: renderWidth,
+        height: box.height,
+        windowWidth: renderWidth,
         logging: false,
         // Only the strip: the live editor and the full copy would be cloned for nothing.
         ignoreElements: (el) => !(strip.contains(el) || el.contains(strip) || document.head.contains(el)),
       });
-      for (let i = 0; i < n; i++) {
-        images.push(encoder.crop(canvas, i, pageW, pageH, cycle, scale).then((b) => {
-          opts.onProgress?.(++encoded / pages);
-          return b;
-        }));
-      }
+      images.push(encoder.crop(canvas, box, renderWidth, scale).then((b) => {
+        opts.onProgress?.(++encoded / pages);
+        return b;
+      }));
     }
     strip.remove();
-    return { images: await Promise.all(images), clone, pages, pageW, pageH, cycle, scale, cleanup };
+    return { images: await Promise.all(images), clone, pages, pageBoxes, pageW, pageH, scale, cleanup };
   } catch (err) {
     cleanup();
     throw err;
   } finally {
+    opts.signal?.removeEventListener('abort', onAbort);
     encoder?.close();
   }
 }
@@ -397,10 +432,10 @@ function pageEncoder() {
   }
   let next = 0;
   return {
-    crop(canvas: HTMLCanvasElement, i: number, pageW: number, pageH: number, cycle: number, scale: number): Promise<Blob> {
-      if (!n) return cropPage(canvas, i, pageW, pageH, cycle, scale);
+    crop(canvas: HTMLCanvasElement, box: PageBox, renderWidth: number, scale: number): Promise<Blob> {
+      if (!n) return cropPage(canvas, box, scale);
       const id = next++;
-      return createImageBitmap(canvas, 0, Math.round(i * cycle * scale), Math.round(pageW * scale), Math.round(pageH * scale))
+      return createImageBitmap(canvas, Math.round(box.left * scale), 0, Math.round(box.width * scale), Math.round(box.height * scale))
         .then((bitmap) => new Promise<Blob>((resolve, reject) => {
           pending.set(id, { resolve, reject });
           workers[id % n].postMessage({ id, bitmap }, [bitmap]);
@@ -410,33 +445,33 @@ function pageEncoder() {
   };
 }
 
-// Crop page i's surface [i*cycle, i*cycle+pageH] out of a strip starting at page 0 of it.
+// Crop one page-sized surface out of a strip that reserves the widest paper.
 function cropPage(
-  canvas: HTMLCanvasElement, i: number,
-  pageW: number, pageH: number, cycle: number, scale: number,
+  canvas: HTMLCanvasElement, box: PageBox, scale: number,
 ): Promise<Blob> {
   const tmp = document.createElement('canvas');
-  tmp.width = Math.round(pageW * scale);
-  tmp.height = Math.round(pageH * scale);
+  tmp.width = Math.round(box.width * scale);
+  tmp.height = Math.round(box.height * scale);
   const ctx = tmp.getContext('2d')!;
   // JPEG (DCTDecode) keeps the file small; q0.92 @2× scale stays visually crisp.
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, tmp.width, tmp.height);
-  ctx.drawImage(canvas, 0, i * cycle * scale, pageW * scale, pageH * scale, 0, 0, pageW * scale, pageH * scale);
+  ctx.drawImage(canvas, box.left * scale, 0, box.width * scale, box.height * scale, 0, 0, box.width * scale, box.height * scale);
   return new Promise((resolve, reject) => tmp.toBlob(
     (b) => (b ? resolve(b) : reject(new Error('page image could not be encoded'))), 'image/jpeg', 0.92));
 }
 
 // The page each comment sits on. Only the raster paths can say: they print the editor's
 // own pagination, while the vector path re-paginates in the browser.
-function withAnchorPages(list: PrintedComment[], source: HTMLElement, cycle: number): PrintedComment[] {
+function withAnchorPages(list: PrintedComment[], source: HTMLElement, pageBoxes: PageBox[]): PrintedComment[] {
   const base = source.getBoundingClientRect();
   const scale = source.offsetWidth ? base.width / source.offsetWidth : 1;
   return list.map((c) => {
     const el = source.querySelector(`[data-comment="${CSS.escape(c.id)}"]`);
     if (!el) return c;
     const top = (el.getBoundingClientRect().top - base.top) / scale;
-    return { ...c, page: Math.max(1, Math.floor(top / cycle) + 1) };
+    const page = pageBoxes.findIndex((box) => top >= box.top && top < box.top + box.height) + 1;
+    return { ...c, page: Math.max(1, page || pageBoxes.length) };
   });
 }
 
@@ -495,36 +530,37 @@ async function renderCommentPages(
 // Render the document to A4 pages (raster + invisible text) and download the PDF, or
 // return its bytes with `toBytes`.
 export async function exportPdf(opts: PdfOptions): Promise<ArrayBuffer | undefined> {
-  const { images, clone, pages, pageW, pageH, cycle, scale, cleanup } = await renderPages(opts);
-  const landscape = (opts.orientation ?? 'portrait') === 'landscape';
+  const { images, clone, pages, pageBoxes, pageW, pageH, scale, cleanup } = await renderPages(opts);
   try {
+    throwIfAborted(opts.signal);
     const runs = collectRuns(clone);
     const comments = opts.printMarkup === false
-      ? [] : withAnchorPages(printedComments(opts.source), opts.source, cycle);
+      ? [] : withAnchorPages(printedComments(opts.source), opts.source, pageBoxes);
     const extra = comments.length
       ? await renderCommentPages(opts, comments, pageW, pageH, scale)
       : { images: [], runs: [] };
     const { jsPDF } = await import('jspdf');
-    const fmt: [number, number] = [pageW * PT, pageH * PT];
-    // compress: Flate the streams (e.g. the text layer); page images are JPEG.
-    const doc = new jsPDF({ unit: 'pt', format: fmt, orientation: landscape ? 'l' : 'p', compress: true });
+    const doc = new jsPDF({ unit: 'pt', format: [pageW * PT, pageH * PT], compress: true });
 
     for (let i = 0; i < pages; i++) {
-      if (i > 0) doc.addPage(fmt, landscape ? 'l' : 'p');
-      doc.addImage(new Uint8Array(await images[i].arrayBuffer()), 'JPEG', 0, 0, pageW * PT, pageH * PT);
+      throwIfAborted(opts.signal);
+      const box = pageBoxes[i] ?? { top: 0, left: 0, width: pageW, height: pageH };
+      const fmt: [number, number] = [box.width * PT, box.height * PT];
+      if (i > 0) doc.addPage(fmt, box.width > box.height ? 'l' : 'p');
+      doc.addImage(new Uint8Array(await images[i].arrayBuffer()), 'JPEG', 0, 0, box.width * PT, box.height * PT);
 
       // Invisible selectable text for this page.
-      const top = i * cycle, bottom = i * cycle + pageH;
+      const top = box.top, bottom = box.top + box.height;
       for (const r of runs) {
         if (r.y < top || r.y >= bottom - 1) continue;
         const fs = Math.max(1, r.h * PT);
         doc.setFontSize(fs);
-        doc.text(r.str, r.x * PT, (r.y - top) * PT + fs * 0.8, { renderingMode: 'invisible', baseline: 'alphabetic' });
+        doc.text(r.str, (r.x - box.left) * PT, (r.y - top) * PT + fs * 0.8, { renderingMode: 'invisible', baseline: 'alphabetic' });
       }
     }
 
     for (let i = 0; i < extra.images.length; i++) {
-      doc.addPage(fmt, landscape ? 'l' : 'p');
+      doc.addPage([pageW * PT, pageH * PT], opts.orientation === 'landscape' ? 'l' : 'p');
       doc.addImage(extra.images[i], 'JPEG', 0, 0, pageW * PT, pageH * PT);
       for (const r of extra.runs[i]) {
         const fs = Math.max(1, r.h * PT);
@@ -550,25 +586,29 @@ export async function exportPdf(opts: PdfOptions): Promise<ArrayBuffer | undefin
 export async function printRaster(opts: PdfOptions): Promise<void> {
   // scale 3 (~288 dpi) for print: near typical printer resolution, sharper on paper
   // than the download's scale-2 raster — at no cost for printing (no file is kept).
-  const { images, pageW, pageH, cycle, scale, cleanup } = await renderPages(opts, 3);
+  const { images, pageBoxes, pageW, pageH, scale, cleanup } = await renderPages(opts, 3);
   cleanup();
   const urls = images.map((b) => URL.createObjectURL(b));
   let imgs = urls;
   const comments = opts.printMarkup === false
-    ? [] : withAnchorPages(printedComments(opts.source), opts.source, cycle);
+    ? [] : withAnchorPages(printedComments(opts.source), opts.source, pageBoxes);
   if (comments.length) imgs = imgs.concat((await renderCommentPages(opts, comments, pageW, pageH, scale)).images);
 
   const title = (opts.fileName ?? deriveFilename(opts.json)).replace(/\.(odt|pdf)$/i, '');
-  // Explicit cm size (orientation baked into w/h) works for any format, unlike a CSS
-  // size keyword. Explicit pt image dims pin each image to exactly one page.
   const dims = pageDimsCm(opts.pageFormat ?? 'A4', opts.orientation ?? 'portrait');
+  const pageRules = pageBoxes.map((box, i) =>
+    `@page p${i} { size: ${(box.width / PX_PER_CM).toFixed(3)}cm ${(box.height / PX_PER_CM).toFixed(3)}cm; margin: 0; }`).join('\n');
   const css = `
+${pageRules}
 @page { size: ${dims.w}cm ${dims.h}cm; margin: 0; }
 html, body { margin: 0; padding: 0; background: #fff; }
-img.pg { display: block; width: ${pageW * PT}pt; height: ${pageH * PT}pt; break-after: page; page-break-after: always; }
+img.pg { display: block; break-after: page; page-break-after: always; }
 img.pg:last-child { break-after: auto; page-break-after: auto; }
 `;
-  const body = imgs.map((src) => `<img class="pg" src="${src}">`).join('');
+  const body = imgs.map((src, i) => {
+    const box = pageBoxes[i] ?? { width: pageW, height: pageH };
+    return `<img class="pg" src="${src}" style="page:p${Math.min(i, pageBoxes.length - 1)}; width:${box.width * PT}pt; height:${box.height * PT}pt;">`;
+  }).join('');
 
   const iframe = document.createElement('iframe');
   iframe.setAttribute('aria-hidden', 'true');

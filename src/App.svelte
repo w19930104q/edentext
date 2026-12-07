@@ -773,9 +773,13 @@
   }
   let fileInput: HTMLInputElement | null = $state(null);
   let pdfBusy = $state(false);
+  let pdfAbort: AbortController | null = null;
   // What the status bar's spinner names; a layout left running after it keeps the name.
   let busyTask = $state<BusyTask | null>(null);
   let busyProgress = $state<number | null>(null);
+  function cancelPdfExport(): void {
+    pdfAbort?.abort();
+  }
   // The spinner is painted before a long synchronous step starts, or not until after it.
   const painted = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
   // The page grid builds a view of the whole document per cell, seconds on a long one,
@@ -1580,7 +1584,9 @@
       return;
     }
     pdfBusy = true;
+    pdfAbort = new AbortController();
     busyTask = 'pdf';
+    busyProgress = 0;
     await painted();
     try {
       // A view showing a finished text prints it finished, merged paragraphs included.
@@ -1594,17 +1600,21 @@
         fileName: suggestedFilename(json),
         orientation: layout.pageOrientation,
         pageFormat: layout.pageFormat,
+        pageBoxes,
         numPages,
+        signal: pdfAbort.signal,
         commentLabels: { heading: t().comments.title, onPage: t().comments.onPage },
         printMarkup: printMarkup(),
         onProgress: (done) => { busyProgress = done; },
       });
     } catch (err) {
       if (toBytes) throw err;
+      if ((err as DOMException)?.name === 'AbortError') return;
       console.error('[pdf] Export failed:', err);
       reportLoadFailure(t().dialogs.couldNotExportPdf, err);
     } finally {
       pdfBusy = false;
+      pdfAbort = null;
       busyTask = null;
       busyProgress = null;
     }
@@ -1858,6 +1868,7 @@
         fileName: suggestedFilename(json),
         orientation: layout.pageOrientation,
         pageFormat: layout.pageFormat,
+        pageBoxes,
         numPages,
         commentLabels: { heading: t().comments.title, onPage: t().comments.onPage },
         printMarkup: printMarkup(),
@@ -2630,7 +2641,7 @@
       <CollabNews covered={!!collabNotice} endCovered={!!collabNotice || readerNudge} />
       {#if readerNudge}<span class="collab-hint" role="status" data-hint="reading">{t().collab.readingNudge}</span>{/if}
     {/if}
-    <BusyIndicator {editor} task={busyTask} progress={busyProgress} />
+    <BusyIndicator {editor} task={busyTask} progress={busyProgress} onCancel={cancelPdfExport} />
     <div class="zoom-controls">
       <button class="zoom-btn" onclick={() => setZoom(zoom - 10)} disabled={zoom <= MIN_ZOOM} title={t().status.zoomOut}>−</button>
       <input

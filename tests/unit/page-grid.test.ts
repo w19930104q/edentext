@@ -77,6 +77,23 @@ describe('PageGrid', () => {
     expect(g.contentBottomOf(3)).toBe(2 * (P + GAP) + P - 131);
   });
 
+  it('keeps a same-paper section start as a first page', () => {
+    const g = new PageGrid(P, 0, BASE);
+    g.setFrom(2, P, 0, [200, 76, 300, 131], true);
+    expect(g.isSectionStart(2)).toBe(true);
+    expect(g.contentTopOf(2)).toBe(P + GAP + 200);
+    expect(g.contentTopOf(3)).toBe(2 * (P + GAP) + 76);
+    expect(g.contentBottomOf(2)).toBe(P + GAP + P - 300);
+    expect(g.contentBottomOf(3)).toBe(2 * (P + GAP) + P - 131);
+  });
+
+  it('restores a same-paper section start from published runs', () => {
+    const g = gridFromRuns(`2|${P}|0|200|76|300|131|1`, P, BASE);
+    expect(g.isSectionStart(2)).toBe(true);
+    expect(g.contentTopOf(2)).toBe(P + GAP + 200);
+    expect(g.contentTopOf(3)).toBe(2 * (P + GAP) + 76);
+  });
+
   it("lets a page's own reach win over its section's", () => {
     // A page number a digit longer wraps the footer on that page alone.
     const g = gridFromRuns(`1|${P}|0|76|76|76|76`, P, BASE, '3|90|131');

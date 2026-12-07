@@ -243,19 +243,20 @@ export function rowSpanGroups(
   return leader;
 }
 
-// "fromPage|height|left|topFirst|topRest|bottomFirst|bottomRest,…" — the runs the last
-// pass reported (Editor.svelte publishes them). `left` is where the page sits in the
-// sheet .paper reserves, which is the widest section's: a narrower page is centred in
-// it, so anything placed from a page corner has to start there rather than at the sheet
-// edge. The four reaches are the section's own; a run without them takes `base`.
+// "fromPage|height|left|topFirst|topRest|bottomFirst|bottomRest|sectionStart,…" — the
+// runs the last pass reported (Editor.svelte publishes them). `left` is where the page
+// sits in the sheet .paper reserves, which is the widest section's: a narrower page is
+// centred in it, so anything placed from a page corner has to start there rather than at
+// the sheet edge. The four reaches are the section's own; a run without them takes base.
 export function gridFromRuns(raw: string, pageHeight: number, base: Band = DEFAULT_BAND, own = ''): PageGrid {
   const grid = new PageGrid(pageHeight, 0, base);
   for (const [page, reach] of pageReaches(own)) grid.setReach(page, reach);
   for (const part of raw.split(',')) {
-    const [from, height, left, ...reach] = part.split('|').map(Number);
+    const [from, height, left, ...values] = part.split('|').map(Number);
     if (Number.isFinite(from) && Number.isFinite(height) && from >= 1 && height > 0) {
+      const reach = values.slice(0, 4);
       const band = reach.length === 4 && reach.every(Number.isFinite) ? (reach as Band) : base;
-      grid.setFrom(from, height, Number.isFinite(left) ? left : 0, band);
+      grid.setFrom(from, height, Number.isFinite(left) ? left : 0, band, values[4] === 1);
     }
   }
   return grid;
@@ -289,19 +290,27 @@ function tableDrawsBorders(el: HTMLElement): boolean {
 export class PageGrid {
   private runs: { from: number; height: number; left: number; band: Band }[];
   private own = new Map<number, [number, number]>();
+  private sectionStarts = new Set<number>([1]);
 
   constructor(baseHeight: number, baseLeft = 0, baseBand: Band = DEFAULT_BAND) {
     this.runs = [{ from: 1, height: baseHeight, left: baseLeft, band: baseBand }];
   }
 
   /** Every page from `page` on is `height` tall, until a later section says otherwise. */
-  setFrom(page: number, height: number, left = 0, band: Band = this.runs[0].band): void {
+  setFrom(page: number, height: number, left = 0, band: Band = this.runs[0].band, sectionStart = false): void {
     while (this.runs.length > 1 && this.runs[this.runs.length - 1].from >= page) this.runs.pop();
+    if (sectionStart) this.sectionStarts.add(page);
+    else this.sectionStarts.delete(page);
     const last = this.runs[this.runs.length - 1];
     if (last.from === page) { last.height = height; last.left = left; last.band = band; }
-    else if (last.height !== height || last.left !== left || last.band.some((v, i) => v !== band[i])) {
+    else if (sectionStart || last.height !== height || last.left !== left || last.band.some((v, i) => v !== band[i])) {
       this.runs.push({ from: Math.max(1, page), height, left, band });
     }
+  }
+
+  /** Whether a section begins on this page, even when its paper matches the prior one. */
+  isSectionStart(page: number): boolean {
+    return this.sectionStarts.has(page);
   }
 
   /** `page`'s own top and bottom reach, where they differ from its section's. */
@@ -312,7 +321,8 @@ export class PageGrid {
   /** How far the zones reach into `page` from its top and its bottom edge. */
   reachOf(page: number): [number, number] {
     const run = this.runAt(page);
-    return this.own.get(page) ?? [run.band[page === run.from ? 0 : 1], run.band[page === run.from ? 2 : 3]];
+    const first = page === run.from || this.isSectionStart(page);
+    return this.own.get(page) ?? [run.band[first ? 0 : 1], run.band[first ? 2 : 3]];
   }
 
   /** The run governing `page` — its section's paper and reaches. */
@@ -2396,7 +2406,7 @@ export const PageBreaks = Extension.create({
                 }
                 // Its paper governs from its first page on. Setting it here can only move
                 // pages *below* that one, so the page just resolved stays valid.
-                grid.setFrom(sectionFirstPage, paperAt(sectionIndex), 0, reachAt(sectionIndex));
+                grid.setFrom(sectionFirstPage, paperAt(sectionIndex), 0, reachAt(sectionIndex), true);
               }
               const [topFirst, topRest, bottomFirst, bottomRest] = reachAt(sectionIndex);
               const onFirst = page === sectionFirstPage;

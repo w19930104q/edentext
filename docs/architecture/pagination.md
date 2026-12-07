@@ -95,7 +95,9 @@ here on is this tall") instead of one cycle, and the sheets are one box per page
 (`PageSheetLayer`). `placeLeaves` builds its own grid as each section's first page
 becomes known, so a pass never measures its own last answer; it reports the runs, and
 `Editor.svelte` publishes them as `--pb-page-runs` for every other consumer (the TOC, a
-cross-reference, a page-anchored frame) plus `--pb-section-page` for the next pass.
+cross-reference, a page-anchored frame) plus `--pb-section-page` for the next pass. A
+section boundary is recorded even when the paper and reach match the previous run, or its
+first page would incorrectly use the following pages' header and footer bands.
 `.paper` reserves the **widest** section's paper (`--pb-paper-width`) or a landscape page
 would be cut at the sheet edge, and a narrower section splits the difference between its
 two insets, on top of its own margins — so each page is **centred** in that box, as both

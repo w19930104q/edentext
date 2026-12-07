@@ -480,7 +480,7 @@ import { EMPTY_PAGE_DECOR, type PageDecor } from '../storage/pageDecor';
     ].map(({ page, section }) => {
       const paper = sectionPaper[clamp(section, sectionPaper.length)];
       const reach = sectionReaches[clamp(section, sectionReaches.length)];
-      return [page, paper.h, Math.round((paperWidth - paper.w) / 2), ...reach].join('|');
+      return [page, paper.h, Math.round((paperWidth - paper.w) / 2), ...reach, 1].join('|');
     }).join(','));
     s.setProperty('--pb-content-top-rest', `${effTopRest}px`);
     s.setProperty('--pb-content-top-first', `${effTopFirst}px`);
