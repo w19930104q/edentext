@@ -25,6 +25,8 @@ export type SessionApp = {
   /** Opens a start file unasked; `name` is without extension. */
   load: (bytes: Uint8Array, name: string) => Promise<boolean>;
   name: () => string;
+  /** Existing header/footer StateStep values to seed the shared store map. */
+  stores?: () => Record<string, unknown>;
   /** Asks a joiner without a name for one; '' joins as a guest. */
   askName: () => Promise<string>;
 };
@@ -86,6 +88,7 @@ function host(app: SessionApp): SessionHost {
     snapshot: app.snapshot,
     load: app.load,
     name: app.name,
+    stores: app.stores,
     user: () => self,
     onChange: (next) => {
       // Comments there when the doc first arrives were written before; only later ones can name this user.

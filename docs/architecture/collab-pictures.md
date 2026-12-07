@@ -5,15 +5,18 @@ How a session moves pictures (`src/lib/collab/pictures.ts`); the overview is in
 
 ## Keys
 
-A picture over 4 kB is named by its content key, `idb:<key>` as in autosave, and its
-data-URI is held in memory (`imageStore.ts`). Moving, resizing or undoing it then moves
-only the key; the bytes travel once to each client.
+A picture over 4 kB is named by its complete data-URI SHA-256 key, `idb:<key>` as in
+autosave, and its data-URI is held in memory (`imageStore.ts`). The older sampled
+head/tail/length FNV keys remain accepted for old archives and session stores. Moving,
+resizing or undoing it then moves only the key; the bytes travel once to each client.
 
 - **Body.** The plugin keys every picture a transaction brings in the same dispatch,
   before the sync plugin writes the fragment. A drag deletes and inserts the node, which
   now carries only its key. Leaving puts the pictures back, outside the history.
 - **Stores** (headers and footers, any `StateStep` value): `attachYjsUndo` takes a codec
   that packs every `src` written into the map `state` and unpacks what comes out. The
+  starter also seeds its current six zone docs per section (`SessionHost.stores`) before
+  sync starts, so header/footer pictures inserted before sharing are in the map too. The
   app's stores keep the pictures themselves, so export, autosave and print read them
   as outside a session. A store's picture new here goes to all like the body's; the
   starter's are held at binding and sent to nobody. A key not held yet is asked for; when it comes, every store naming it is put into effect again
@@ -35,8 +38,11 @@ only the key; the bytes travel once to each client.
 - `PICTURE` `[to][key length][key][head length][head][body]`: a base64 data-URI goes as
   its head (`data:image/png;base64,`) and its decoded bytes, a quarter less than the
   text. One that is not base64, or whose base64 would not encode back the same, goes as
-  text with an empty head. Neither: the sender lacks it. The receiver takes a picture
-  only under the key its data-URI gives.
+  text with an empty head. Neither: the sender lacks it. `readPictureFrame` checks every
+  length before reading; a cut-short or identity-mismatched frame is ignored for that
+  key and its ask is retried, so one damaged image cannot affect another. The receiver
+  takes a picture only when its reconstructed data-URI matches the wire key under the
+  current full hash or a legacy sampled key.
 - A new picture goes to everyone (`to` 0), unless nobody else is in the room: whoever comes
   asks for it. `WANT` and its answer go to one client, and the relay passes them to that
   client alone. A `WANT` gets each key it names once, one picture per task, queued through a

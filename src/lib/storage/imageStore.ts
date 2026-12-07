@@ -1,5 +1,7 @@
 import { openDb, idbRequest } from './idb';
 import { fnv1a } from '../utils/hash';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 
 // The document's pictures, out of the autosaved JSON and into IndexedDB. localStorage's
 // ~5 MB quota is a handful of photos, and a document that exceeds it stops saving; the
@@ -13,12 +15,23 @@ export const IDB_SRC = 'idb:';
 // than the bytes save.
 const MIN_STASH_CHARS = 4096;
 
-// Content key: FNV-1a over the head, the tail and the length, not the whole data-URI —
-// a photo is megabytes, and this runs on every autosave. Two different pictures
-// agreeing on all three is not something a document produces.
-export function keyOf(src: string): string {
+// The key is the complete data-URI identity. Sampling head/tail/length let two
+// equal-length pictures with different middles collide and overwrite one store entry.
+export function contentKeyOf(src: string): string {
+  return bytesToHex(sha256(new TextEncoder().encode(src)));
+}
+
+// Archives and session stores written before full-content keys keep the sampled key.
+export function legacyKeyOf(src: string): string {
   const sample = src.length <= 8192 ? src : src.slice(0, 4096) + src.slice(-4096);
   return `${fnv1a(sample).toString(36)}${src.length.toString(36)}`;
+}
+
+export const keyOf = contentKeyOf;
+
+/** Accepts current full-content keys and keys from older sampled archives. */
+export function pictureKeyMatches(key: string, src: string): boolean {
+  return key === contentKeyOf(src) || key === legacyKeyOf(src);
 }
 
 type Json = { attrs?: Record<string, unknown>; content?: Json[] } & Record<string, unknown>;
@@ -228,24 +241,20 @@ export function fetchImagesWith(fn: ((key: string) => void) | null): void {
 }
 
 /**
- * The document with every held session key back as its picture, for whatever leaves the
- * editor (a file, autosave). `missing` counts the keys no one here holds.
+ * Every `idb:` reference replaced by a picture held in this session, for whatever
+ * leaves the editor (a file, autosave). `missing` counts keys with no held bytes.
  */
-export function withHeldImages<T extends object>(json: T): { json: T; missing: number } {
+export function withHeldImages<T>(value: T): { json: T; missing: number } {
   let missing = 0;
-  if (!held.size && !wanted) return { json, missing };
-  const walk = (node: Json): Json => {
-    const src = node?.attrs?.src;
-    const content = node?.content?.map(walk);
-    let attrs = node?.attrs;
-    if (typeof src === 'string' && src.startsWith(IDB_SRC)) {
-      const data = held.get(src.slice(IDB_SRC.length));
-      if (data) attrs = { ...attrs, src: data };
-      else missing++;
-    }
-    return content || attrs !== node?.attrs ? { ...node, ...(attrs ? { attrs } : {}), ...(content ? { content } : {}) } : node;
-  };
-  return { json: walk(json as unknown as Json) as unknown as T, missing };
+  const json = mapSrcs(value, (src) => {
+    if (!src.startsWith(IDB_SRC)) return src;
+    const key = src.slice(IDB_SRC.length);
+    const data = held.get(key);
+    if (data) return data;
+    missing++;
+    return src;
+  });
+  return { json: json as T, missing };
 }
 
 export async function restoreImages(json: object): Promise<number> {

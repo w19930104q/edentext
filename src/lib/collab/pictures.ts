@@ -2,7 +2,7 @@ import type { Fragment, Slice } from '@tiptap/pm/model';
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
 import { AttrStep, type Step } from '@tiptap/pm/transform';
-import { IDB_SRC, distanceOf, fetchImagesWith, heldImage, holdImage, imageKey, lackedKeys, mapSrcs, untilHeld } from '../storage/imageStore';
+import { IDB_SRC, distanceOf, fetchImagesWith, heldImage, holdImage, imageKey, lackedKeys, mapSrcs, pictureKeyMatches, untilHeld } from '../storage/imageStore';
 import { bytesToBase64 } from '../import/imageFormats';
 import { task } from '../utils/task';
 import type { PictureStore } from './pictureStore';
@@ -19,6 +19,40 @@ const STALL_MS = 10_000;  // an ask whose client sends no picture or part this l
 const MAX_OWED = 256;     // keys whose askers a client remembers lacking, to tell them once it holds one
 const PER_PEER = 3;       // pictures asked of one client at a time, nearest the viewport first
 const BASE64 = ';base64,';
+const MAX_KEY_BYTES = 128;
+
+type PictureFrame = { to: number; key: string; src?: string; lacks: boolean };
+
+/**
+ * Parses one PICTURE plain frame with every declared length checked. A cut-short or
+ * malformed frame returns null instead of making DataView or a slice read past the end.
+ */
+export function readPictureFrame(plain: Uint8Array, dec: TextDecoder = new TextDecoder()): PictureFrame | null {
+  try {
+    if (plain.length < 13) return null;
+    const v = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+    const to = v.getUint32(1);
+    const keyLen = v.getUint32(5);
+    if (!Number.isInteger(keyLen) || keyLen < 1 || keyLen > MAX_KEY_BYTES || 13 + keyLen > plain.length) return null;
+    const key = dec.decode(plain.subarray(9, 9 + keyLen));
+    if (!/^[A-Za-z0-9_-]+$/.test(key)) return null;
+    const headLenAt = 9 + keyLen;
+    const headLen = v.getUint32(headLenAt);
+    const headAt = headLenAt + 4;
+    if (headAt + headLen > plain.length) return null;
+    const head = plain.subarray(headAt, headAt + headLen);
+    const body = plain.subarray(headAt + headLen);
+    if (headLen === 0) {
+      if (!body.length) return { to, key, lacks: true };
+      return { to, key, src: dec.decode(body), lacks: false };
+    }
+    const prefix = dec.decode(head);
+    if (!/^data:[\w.+-]+\/[\w.+-]+(?:;[\w=-]+)*,$/.test(prefix)) return null;
+    return { to, key, src: prefix + bytesToBase64(body), lacks: false };
+  } catch {
+    return null;
+  }
+}
 
 // A base64 data-URI travels as its head (`data:image/png;base64,`) and its bytes, a quarter
 // shorter; any other, or one whose base64 would not come back the same, as its text alone.
@@ -129,7 +163,10 @@ export function sessionPictures(w: Wire): Pictures {
   // asked again of a client newly known, or of one that says it holds it now (`HAS`). Asks go
   // round the clients; one whose answer was lost is asked again once the round is through.
   // A joiner first looks in its store (`looking`), which holds what it had before a reload.
-  const wants = new Map<string, { tried: Set<number>; lacks: Set<number>; to: number | null; at: number; short: boolean; looking: boolean }>();
+  const wants = new Map<string, {
+    tried: Set<number>; lacks: Set<number>; to: number | null; at: number;
+    short: boolean; looking: boolean; retries: number; retryAt: number;
+  }>();
   const owed = new Map<string, Set<number>>();
   // Pictures on their way to everyone, with the clients there then: their edit may arrive
   // first, and an ask of theirs, to this client or any that got it already, would send the
@@ -174,7 +211,9 @@ export function sessionPictures(w: Wire): Pictures {
       if (heldImage(key)) wants.delete(key);
       else if (x.to !== null) load.set(x.to, (load.get(x.to) ?? 0) + 1);
     }
-    const open = [...wants].filter(([, x]) => x.to === null && !x.looking).map(([key, x]) => ({ key, x, far: distanceOf(key) }));
+    const now = Date.now();
+    const open = [...wants].filter(([, x]) => x.to === null && !x.looking && now >= x.retryAt)
+      .map(([key, x]) => ({ key, x, far: distanceOf(key) }));
     for (const { key, x } of open.sort((a, b) => a.far - b.far)) {
       let untried = peers.filter((p) => !x.tried.has(p));
       if (!untried.length) {
@@ -197,8 +236,12 @@ export function sessionPictures(w: Wire): Pictures {
     if (missing() !== before) w.changed();
     if ([...wants.values()].some((x) => x.to !== null)) watch ??= setInterval(recheck, 1000);
     else { clearInterval(watch); watch = undefined; }
+    const retryWaits = [...wants.values()]
+      .filter((x) => x.to === null && !x.looking && Date.now() < x.retryAt)
+      .map((x) => x.retryAt - Date.now());
+    if (retryWaits.length) soon(Math.max(50, Math.min(10_000, ...retryWaits)));
   };
-  const soon = () => { timer ??= setTimeout(ask, BATCH_MS); };
+  const soon = (delay = BATCH_MS) => { timer ??= setTimeout(ask, delay); };
   // When a picture last came from each client, which shows its answers are moving.
   const came = new Map<number, number>();
   const recheck = () => {
@@ -210,14 +253,17 @@ export function sessionPictures(w: Wire): Pictures {
   };
   const want = (key: string) => {
     if (heldImage(key) || wants.has(key)) return;
-    const x = { tried: new Set<number>(), lacks: new Set<number>(), to: null, at: 0, short: false, looking: !!w.store };
+    const x = {
+      tried: new Set<number>(), lacks: new Set<number>(), to: null, at: 0,
+      short: false, looking: !!w.store, retries: 0, retryAt: 0,
+    };
     wants.set(key, x);
     if (!w.store) return soon();
     // Taken only under its own key, as from the wire.
     void w.store.get(key).then((src) => {
       x.looking = false;
       if (wants.get(key) !== x) return;
-      if (src && imageKey(src) === key && holdImage(key, src)) got(key);
+      if (src && pictureKeyMatches(key, src) && holdImage(key, src)) got(key);
       else soon();
     });
   };
@@ -231,6 +277,16 @@ export function sessionPictures(w: Wire): Pictures {
     w.arrived(key);
     for (const p of owed.get(key) ?? []) w.send(HAS, p, w.me, enc.encode(key));
     owed.delete(key);
+  };
+  // A complete frame whose identity check fails is one damaged answer, not a reason
+  // to touch another key or mark the sender permanently absent.
+  const rejectPicture = (key: string, from: number) => {
+    const x = wants.get(key);
+    if (!x || x.to !== from) return;
+    x.to = null;
+    x.retries++;
+    x.retryAt = Date.now() + Math.min(250 * 2 ** Math.min(x.retries - 1, 5), 4000);
+    soon();
   };
   fetchImagesWith(want);
   // Scrolling elsewhere changes which pictures come next.
@@ -270,22 +326,27 @@ export function sessionPictures(w: Wire): Pictures {
       const v = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
       if (plain[0] === PICTURE) {
         came.set(from, Date.now());
-        const n = v.getUint32(5), key = dec.decode(plain.subarray(9, 9 + n));
-        const h = v.getUint32(9 + n), head = plain.subarray(13 + n, 13 + n + h), body = plain.subarray(13 + n + h);
-        if (h || body.length) {
-          const src = h ? dec.decode(head) + bytesToBase64(body) : dec.decode(body);
-          // Any client may send it, so it is taken only under its own key.
-          if (imageKey(src) === key && holdImage(key, src)) {
-            // One sent to all reaches the others here too: an ask of theirs is not answered.
-            if (!v.getUint32(1)) sharing.set(key, { those: new Set(w.peers().filter((p) => p !== from)), until: Date.now() + STALL_MS });
-            kept(key);
-            got(key);
-          }
-        } else if (v.getUint32(1) === w.me && wants.get(key)?.to === from) {
+        const picture = readPictureFrame(plain, dec);
+        if (!picture) return true;
+        const { key } = picture;
+        if (picture.lacks) {
+          if (picture.to === w.me && wants.get(key)?.to === from) {
           const x = wants.get(key)!;
           x.lacks.add(from);
           x.to = null;
           soon();
+        }
+          return true;
+        }
+        const src = picture.src ?? '';
+        // Any client may send it, so it is taken only under its own content key.
+        if (pictureKeyMatches(key, src) && holdImage(key, src)) {
+          // One sent to all reaches the others here too: an ask of theirs is not answered.
+          if (picture.to === 0) sharing.set(key, { those: new Set(w.peers().filter((p) => p !== from)), until: Date.now() + STALL_MS });
+          kept(key);
+          got(key);
+        } else {
+          rejectPicture(key, from);
         }
         return true;
       }
@@ -308,7 +369,13 @@ export function sessionPictures(w: Wire): Pictures {
     recheck,
     forget: (id) => { for (const x of sharing.values()) x.those.delete(id); came.delete(id); },
     again: () => {
-      for (const x of wants.values()) x.to = null;
+      for (const x of wants.values()) {
+        x.to = null;
+        x.tried.clear();
+        x.lacks.clear();
+        x.retries = 0;
+        x.retryAt = 0;
+      }
       if (wants.size) soon();
     },
     serving: () => serving,

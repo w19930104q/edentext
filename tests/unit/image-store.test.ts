@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from 'vitest';
-import { stashImages, putImages, IDB_SRC } from '../../src/lib/storage/imageStore';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { stashImages, putImages, IDB_SRC, keyOf, legacyKeyOf, pictureKeyMatches, holdImage, withHeldImages, fetchImagesWith } from '../../src/lib/storage/imageStore';
 import { fakeIndexedDb } from '../fakeIdb';
 
 const big = (fill: string) => `data:image/png;base64,${fill.repeat(5000)}`;
@@ -45,6 +45,44 @@ describe('stashImages', () => {
     const { blobs } = stashImages(doc(para(img(big('C')), img(big('D')))));
     expect(blobs.size).toBe(2);
   });
+
+  it('uses full content identity for equal-length pictures with identical samples', () => {
+    const prefix = 'data:image/png;base64,' + 'A'.repeat(5000);
+    const tail = 'Z'.repeat(4096);
+    const first = `${prefix}${'1'.repeat(12000)}${tail}`;
+    const second = `${prefix}${'2'.repeat(12000)}${tail}`;
+
+    expect(first.length).toBe(second.length);
+    expect(first.slice(0, 4096)).toBe(second.slice(0, 4096));
+    expect(first.slice(-4096)).toBe(second.slice(-4096));
+    expect(legacyKeyOf(first)).toBe(legacyKeyOf(second));
+    expect(keyOf(first)).not.toBe(keyOf(second));
+    expect(pictureKeyMatches(legacyKeyOf(first), first)).toBe(true);
+    expect(pictureKeyMatches(keyOf(first), first)).toBe(true);
+    expect(pictureKeyMatches(keyOf(first), second)).toBe(false);
+
+    const { json: slim, blobs } = stashImages(doc(para(img(first), img(second))));
+    expect(blobs.size).toBe(2);
+    expect(new Set(blobs.keys()).size).toBe(2);
+    expect(JSON.stringify(slim).match(new RegExp(`${IDB_SRC}[0-9a-f]{64}`, 'g'))).toHaveLength(2);
+  });
+
+  it('resolves held session pictures and counts keys still missing', () => {
+    const key = 'a'.repeat(64);
+    const src = 'data:image/png;base64,QQ==';
+    expect(holdImage(key, src)).toBe(true);
+    const value = {
+      found: { attrs: { src: `${IDB_SRC}${key}` } },
+      missing: { attrs: { src: `${IDB_SRC}${'b'.repeat(64)}` } },
+    };
+    const result = withHeldImages(value);
+    expect(result.json.found.attrs.src).toBe(src);
+    expect(result.missing).toBe(1);
+  });
+});
+
+afterEach(() => {
+  fetchImagesWith(null);
 });
 
 describe('putImages', () => {

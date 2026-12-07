@@ -257,6 +257,7 @@ function editorViewOnly(plugin: Plugin): Plugin {
  */
 export function attachYjsUndo(
   editor: Editor, ydoc = new Y.Doc(), codec = PLAIN, repairs: () => boolean = () => true,
+  seedStores: Record<string, unknown> = {},
 ): YjsUndo {
   const frag = ydoc.getXmlFragment('body');
   const side = ydoc.getMap('state');
@@ -266,7 +267,12 @@ export function attachYjsUndo(
   // only learns the pictures its start file gave the stores.
   if (frag.length === 0) {
     prosemirrorToYXmlFragment(withMarks(editor.state.doc), frag);
-    ydoc.transact(() => { for (const [id, v] of stateValues()) for (const [k, e] of packed(id, v, false)) side.set(k, e); });
+    ydoc.transact(() => {
+      for (const [id, v] of stateValues()) for (const [k, e] of packed(id, v, false)) side.set(k, e);
+      // Header/footer values are StateSteps too; seed the starter's existing zones
+      // before sync starts so a joiner's map has their keyed pictures on arrival.
+      for (const [id, v] of Object.entries(seedStores)) for (const [k, e] of packed(id, v, false)) side.set(k, e);
+    });
   } else for (const [, v] of stateValues()) codec.pack(v, false);
   const leaf = (name: string) => !!editor.schema.nodes[name]?.isLeaf;
   const authors = new Authors(ydoc);

@@ -1400,13 +1400,28 @@
   // a session's that nobody here has stop it; a paste's grey squares, filled or settled by the
   // client fetching them, are waited for until their fetch timed out. Returns the document then.
   async function picturesHere(json: TiptapNode): Promise<TiptapNode> {
-    const keys = lackedKeys([json, exportArgs()]);
+    const args = exportArgs();
+    const keys = lackedKeys([json, args]);
     if (keys.length && !await untilHeld(keys, () => (collabView()?.missing ?? 0) > 0)) throw new Error(t().collab.picturesPending);
-    if (!editor || !holdsPictureSquare(editor.state.doc)) return json;
+    if (!editor || !holdsPictureSquare(editor.state.doc)) {
+      if (withHeldImages([json, exportArgs()]).missing) throw new Error(t().collab.picturesPending);
+      return json;
+    }
     collabNotice = 'loading';
     for (const end = Date.now() + 25_000; editor && holdsPictureSquare(editor.state.doc) && Date.now() < end;) await new Promise((ok) => setTimeout(ok, 200));
     if (untrack(() => collabNotice === 'loading')) collabNotice = null;
-    return editor ? squareless(editor.getJSON() as TiptapNode) : json;
+    const ready = editor ? squareless(editor.getJSON() as TiptapNode) : json;
+    const unresolved = withHeldImages([ready, exportArgs()]).missing;
+    if (unresolved) throw new Error(t().collab.picturesPending);
+    return ready;
+  }
+
+  // A save/export never sends an `idb:` reference to the packer: body and every
+  // header/footer/section argument are checked together and resolved from held bytes.
+  function readyExportArgs() {
+    const args = withHeldImages(squareless(exportArgs()));
+    if (args.missing) throw new Error(t().collab.picturesPending);
+    return args.json;
   }
   // A session's start file leaves its large pictures out: the shared doc and stores name them
   // by key and size, and each joiner asks for them, so its text shows before they come.
@@ -1418,12 +1433,13 @@
   // A file never shows a paste's grey square: one still there goes as a failed fetch would.
   const squareless = <T,>(v: T): T => (editor ? withoutPictureSquares(v, editor.schema) : v);
   async function buildBytes(kind: DocumentFormat, json: TiptapNode): Promise<Uint8Array> {
+    const exportOptions = readyExportArgs();
     if (kind === 'docx') {
       const { buildDocx } = await import('./lib/export/docx');
-      return buildDocx(squareless(withPictures(editor ? withFloatOffsets(editor.view, withRenderedBoxHeights(editor.view) as TiptapNode) : json)), ...squareless(exportArgs()));
+      return buildDocx(squareless(withPictures(editor ? withFloatOffsets(editor.view, withRenderedBoxHeights(editor.view) as TiptapNode) : json)), ...exportOptions);
     }
     const { buildOdt } = await import('./lib/export/odt');
-    return buildOdt(squareless(withPictures(editor ? withFloatOffsets(editor.view, withRenderedBoxHeights(editor.view, 'shownHeight') as TiptapNode) : json)), ...squareless(exportArgs()));
+    return buildOdt(squareless(withPictures(editor ? withFloatOffsets(editor.view, withRenderedBoxHeights(editor.view, 'shownHeight') as TiptapNode) : json)), ...exportOptions);
   }
 
   async function handleSave() {
@@ -1767,6 +1783,15 @@
     snapshot: () => startFile(),
     load: (bytes, name) => applyImport(bytes, null, `${name || 'document'}.odt`, { warn: () => {} }),
     name: () => documentName,
+    stores: () => {
+      const stores: Record<string, unknown> = {};
+      const first = hfSetOfState();
+      for (const key of HF_ZONE_KEYS) stores[`hf:0:${key}`] = first[key] ?? null;
+      extraHfSections.forEach((set, index) => {
+        for (const key of HF_ZONE_KEYS) stores[`hf:${index + 1}:${key}`] = set[key] ?? null;
+      });
+      return stores;
+    },
     askName: () => new Promise((resolve) => { collabNamed = resolve; collabNaming = true; collabOpen = true; }),
   };
   let collabNaming = $state(false);
@@ -1887,13 +1912,13 @@
         margins: layout.pageMargins,
         orientation: layout.pageOrientation,
         pageFormat: layout.pageFormat,
-        headerDoc,
-        footerDoc,
-        headerFirstDoc,
-        footerFirstDoc,
+        headerDoc: withHeldImages(headerDoc).json,
+        footerDoc: withHeldImages(footerDoc).json,
+        headerFirstDoc: withHeldImages(headerFirstDoc).json,
+        footerFirstDoc: withHeldImages(footerFirstDoc).json,
         differentFirstPage: layout.differentFirstPage,
-        headerEvenDoc,
-        footerEvenDoc,
+        headerEvenDoc: withHeldImages(headerEvenDoc).json,
+        footerEvenDoc: withHeldImages(footerEvenDoc).json,
         differentOddEven: layout.differentOddEven,
         commentLabels: { heading: t().comments.title, onPage: t().comments.onPage },
         printMarkup: printMarkup(),

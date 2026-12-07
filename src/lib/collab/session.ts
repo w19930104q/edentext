@@ -111,6 +111,8 @@ export type SessionHost = {
   load(bytes: Uint8Array, name: string): Promise<boolean>;
   /** The open document's name, which a joiner's copy takes. */
   name(): string;
+  /** Existing header/footer StateStep values the starter brings into the map. */
+  stores?: () => Record<string, unknown>;
   user(): SessionUser;
   onChange(view: SessionView): void;
   /** A chat message from someone listed; never stored, nor part of the doc. */
@@ -738,7 +740,8 @@ export async function startSession(editor: Editor, host: SessionHost): Promise<S
   // The shared doc names the pictures by key; joiners ask for them as for any other.
   const keyed = keyPictures(editor.state);
   if (keyed) editor.view.dispatch(keyed);
-  return connect(editor, writeKeys(newKey())!, host, ydoc, (codec) => attachYjsUndo(editor, ydoc, codec), null);
+  return connect(editor, writeKeys(newKey())!, host, ydoc,
+    (codec) => attachYjsUndo(editor, ydoc, codec, () => true, host.stores?.() ?? {}), null);
 }
 
 /**

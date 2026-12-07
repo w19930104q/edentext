@@ -4,6 +4,8 @@ import * as Y from 'yjs';
 import '../src/lib/editor/yjsRedo';
 import { cipher, keyBytes, linkKeys, newKey, opened, roomId, seal, sessionLink, signed, unseal, viewLink, writeKeys } from '../src/lib/collab/key';
 import { openChannel } from '../src/lib/collab/channel';
+import { sessionPictures, readPictureFrame, PICTURE } from '../src/lib/collab/pictures';
+import { contentKeyOf, heldImage, fetchImagesWith, IDB_SRC } from '../src/lib/storage/imageStore';
 import { WebSocketServer } from 'ws';
 import { deflateRawSync } from 'node:zlib';
 // @ts-expect-error plain JavaScript module, shipped as its own container
@@ -373,5 +375,75 @@ describe('shared undo', () => {
       expect([text(b), text(reload)]).toEqual([text(a), text(a)]);
       expect(text(a)).toBe(before);
     }
+  });
+});
+
+describe('picture transfer recovery', () => {
+  it('keeps a damaged frame to one key and refills that picture after a reconnect', async () => {
+    const enc = new TextEncoder();
+    const frame = (kind: number, ...parts: (number | Uint8Array)[]): Uint8Array => {
+      const out = new Uint8Array(1 + parts.reduce((n, p) => n + (typeof p === 'number' ? 4 : p.length), 0));
+      const view = new DataView(out.buffer);
+      let at = 1;
+      out[0] = kind;
+      for (const part of parts) {
+        if (typeof part === 'number') { view.setUint32(at, part); at += 4; }
+        else { out.set(part, at); at += part.length; }
+      }
+      return out;
+    };
+    const pictureFrame = (to: number, key: string, src: string): Uint8Array => {
+      const keyBytes = enc.encode(key);
+      return frame(PICTURE, to, keyBytes.length, keyBytes, 0, enc.encode(src));
+    };
+
+    const first = 'data:image/png;base64,' + 'A'.repeat(5000);
+    const second = 'data:image/png;base64,' + 'B'.repeat(5000);
+    const firstKey = contentKeyOf(first);
+    const secondKey = contentKeyOf(second);
+
+    // A length field past the frame used to make DataView throw inside receive.
+    const cutShort = new Uint8Array(19);
+    cutShort[0] = PICTURE;
+    new DataView(cutShort.buffer).setUint32(1, 2);
+    new DataView(cutShort.buffer).setUint32(5, 64);
+    expect(readPictureFrame(cutShort)).toBeNull();
+
+    const sent: number[] = [];
+    const pictures = sessionPictures({
+      me: 2,
+      send: (kind) => sent.push(kind),
+      post: (done) => queueMicrotask(done),
+      peers: () => [1],
+      unknown: () => false,
+      heard: () => Date.now(),
+      incoming: () => false,
+      changed: () => {},
+      arrived: () => {},
+      store: null,
+    });
+
+    pictures.unpack({ body: { attrs: { src: `${IDB_SRC}${firstKey}` } } });
+    pictures.unpack({ header: { attrs: { src: `${IDB_SRC}${secondKey}` } } });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    const truncated = pictureFrame(2, firstKey, first).subarray(0, pictureFrame(2, firstKey, first).length - 120);
+    expect(() => pictures.receive(cutShort, 1)).not.toThrow();
+    expect(pictures.receive(truncated, 1)).toBe(true);
+    expect(heldImage(firstKey)).toBeUndefined();
+
+    pictures.receive(pictureFrame(2, secondKey, second), 1);
+    expect(heldImage(secondKey)).toBe(second);
+    expect(heldImage(firstKey)).toBeUndefined();
+
+    // The new line asks every wanted key again; the valid first answer then lands.
+    pictures.again();
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    pictures.receive(pictureFrame(2, firstKey, first), 1);
+    expect(heldImage(firstKey)).toBe(first);
+    expect(pictures.missing()).toBe(0);
+    expect(sent).toContain(7);
+    pictures.close();
+    fetchImagesWith(null);
   });
 });
